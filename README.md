@@ -48,7 +48,8 @@ The server reads configuration from environment variables:
 | Variable | Required | Description |
 |---|---:|---|
 | `WALLABAG_BASE_URL` | Yes | Base URL of your wallabag instance, e.g. `https://app.wallabag.it` |
-| `WALLABAG_ACCESS_TOKEN` | Optional | Existing OAuth access token; if set, password grant is skipped |
+| `WALLABAG_ACCESS_TOKEN` | Optional | Existing OAuth access token; used first, and renewed with the refresh token or password grant if it expires and those are set |
+| `WALLABAG_REFRESH_TOKEN` | Optional | OAuth refresh token, used with the client id and secret to renew an expired access token |
 | `WALLABAG_CLIENT_ID` | Required unless access token is set | OAuth client id from wallabag's developer client page |
 | `WALLABAG_CLIENT_SECRET` | Required unless access token is set | OAuth client secret |
 | `WALLABAG_USERNAME` | Required unless access token is set | wallabag username |
