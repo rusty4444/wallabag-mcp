@@ -27,6 +27,13 @@ def main() -> None:
         print("Error: WALLABAG_BASE_URL is required", file=sys.stderr)
         sys.exit(1)
 
+    timeout_raw = os.environ.get("WALLABAG_TIMEOUT", "20")
+    try:
+        timeout = float(timeout_raw)
+    except ValueError:
+        print(f"Error: WALLABAG_TIMEOUT must be a number of seconds, got {timeout_raw!r}", file=sys.stderr)
+        sys.exit(1)
+
     api.configure(
         base_url=base_url,
         client_id=os.environ.get("WALLABAG_CLIENT_ID"),
@@ -35,7 +42,7 @@ def main() -> None:
         password=os.environ.get("WALLABAG_PASSWORD"),
         access_token=os.environ.get("WALLABAG_ACCESS_TOKEN"),
         refresh_token=os.environ.get("WALLABAG_REFRESH_TOKEN"),
-        timeout=float(os.environ.get("WALLABAG_TIMEOUT", "20")),
+        timeout=timeout,
     )
     mcp.run(transport="stdio")
 

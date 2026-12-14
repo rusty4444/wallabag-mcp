@@ -16,6 +16,7 @@ _PASSWORD: str | None = None
 _ACCESS_TOKEN: str | None = None
 _REFRESH_TOKEN: str | None = None
 _TOKEN_EXPIRES_AT = 0.0
+_REJECTED_TOKEN: str | None = None
 _TIMEOUT = 20.0
 
 
@@ -74,26 +75,41 @@ def _credentials() -> tuple[str | None, str | None, str | None, str | None]:
     )
 
 
-def _token() -> str:
+def _token(force_new: bool = False) -> str:
     global _ACCESS_TOKEN, _REFRESH_TOKEN, _TOKEN_EXPIRES_AT
     token = _ACCESS_TOKEN or os.environ.get("WALLABAG_ACCESS_TOKEN")
-    if token and time.time() < _TOKEN_EXPIRES_AT - 30:
-        return token
-    if token and not _TOKEN_EXPIRES_AT:
-        return token
+    if token and not force_new and token != _REJECTED_TOKEN:
+        if time.time() < _TOKEN_EXPIRES_AT - 30:
+            return token
+        if not _TOKEN_EXPIRES_AT:
+            return token
 
+    refresh_token = _REFRESH_TOKEN or os.environ.get("WALLABAG_REFRESH_TOKEN")
     client_id, client_secret, username, password = _credentials()
+    if client_id and client_secret and refresh_token:
+        try:
+            return _grant({"grant_type": "refresh_token", "client_id": client_id, "client_secret": client_secret, "refresh_token": refresh_token})
+        except WallabagError:
+            if not (username and password):
+                raise
     if not (client_id and client_secret and username and password):
         raise WallabagError(
             "Authentication requires WALLABAG_ACCESS_TOKEN or WALLABAG_CLIENT_ID, WALLABAG_CLIENT_SECRET, WALLABAG_USERNAME, and WALLABAG_PASSWORD"
         )
-    data = {
-        "grant_type": "password",
-        "client_id": client_id,
-        "client_secret": client_secret,
-        "username": username,
-        "password": password,
-    }
+    return _grant(
+        {
+            "grant_type": "password",
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "username": username,
+            "password": password,
+        }
+    )
+
+
+def _grant(data: dict[str, str]) -> str:
+    """Request a token from /oauth/v2/token and cache it."""
+    global _ACCESS_TOKEN, _REFRESH_TOKEN, _TOKEN_EXPIRES_AT
     try:
         response = httpx.post(f"{_base_url()}/oauth/v2/token", data=data, timeout=_TIMEOUT)
         response.raise_for_status()
@@ -101,25 +117,45 @@ def _token() -> str:
         raise WallabagError(f"OAuth token request failed: HTTP {exc.response.status_code}: {exc.response.text[:500]}") from exc
     except httpx.HTTPError as exc:
         raise WallabagError(f"OAuth token request failed: {exc}") from exc
-    payload = response.json()
-    _ACCESS_TOKEN = str(payload["access_token"])
-    _REFRESH_TOKEN = payload.get("refresh_token")
-    _TOKEN_EXPIRES_AT = time.time() + int(payload.get("expires_in") or 3600)
+    try:
+        payload = response.json()
+        access_token = str(payload["access_token"])
+        expires_in = int(payload.get("expires_in") or 3600)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise WallabagError(f"OAuth token response did not contain an access_token: {response.text[:200]}") from exc
+    _ACCESS_TOKEN = access_token
+    _REFRESH_TOKEN = payload.get("refresh_token") or _REFRESH_TOKEN
+    _TOKEN_EXPIRES_AT = time.time() + expires_in
     return _ACCESS_TOKEN
 
 
+def _can_reauthenticate() -> bool:
+    client_id, client_secret, username, password = _credentials()
+    refresh_token = _REFRESH_TOKEN or os.environ.get("WALLABAG_REFRESH_TOKEN")
+    return bool(client_id and client_secret and ((username and password) or refresh_token))
+
+
 def _request(method: str, path: str, *, params: dict[str, Any] | None = None, json_body: dict[str, Any] | None = None) -> Any:
+    global _REJECTED_TOKEN
     url = f"{_base_url()}{path}"
-    headers = {"Accept": "application/json", "Authorization": f"Bearer {_token()}"}
-    if json_body is not None:
-        headers["Content-Type"] = "application/json"
-    try:
-        response = httpx.request(method, url, headers=headers, params=_drop_none(params or {}), json=json_body, timeout=_TIMEOUT)
-        response.raise_for_status()
-    except httpx.HTTPStatusError as exc:
-        raise WallabagError(f"{method} {path} failed: HTTP {exc.response.status_code}: {exc.response.text[:500]}") from exc
-    except httpx.HTTPError as exc:
-        raise WallabagError(f"{method} {path} failed: {exc}") from exc
+    token = _token()
+    for attempt in range(2):
+        headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+        if json_body is not None:
+            headers["Content-Type"] = "application/json"
+        try:
+            response = httpx.request(method, url, headers=headers, params=_drop_none(params or {}), json=json_body, timeout=_TIMEOUT)
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            # An expired or revoked token: get a new one once, if we can, and retry.
+            if exc.response.status_code == 401 and attempt == 0 and _can_reauthenticate():
+                _REJECTED_TOKEN = token
+                token = _token(force_new=True)
+                continue
+            raise WallabagError(f"{method} {path} failed: HTTP {exc.response.status_code}: {exc.response.text[:500]}") from exc
+        except httpx.HTTPError as exc:
+            raise WallabagError(f"{method} {path} failed: {exc}") from exc
+        break
     if response.status_code == 204 or not response.content:
         return {"ok": True}
     ctype = response.headers.get("content-type", "")
